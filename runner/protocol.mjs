@@ -73,6 +73,30 @@ export function send(frame, callback) {
   return stdout.write(line, callback);
 }
 
+// Flush each image frame before producing the next one so a screenshot cannot
+// fill the shared display/network outbox. Cancellation stops subsequent frames.
+export async function sendAutomationResult(id, value, signal, write = send) {
+  if (!value?.image) {
+    signal.throwIfAborted();
+    write({ type: 'automation-result', id, ok: true, value });
+    return;
+  }
+  const { image, ...metadata } = value;
+  if (image.mimeType !== 'image/png' || typeof image.data !== 'string' || image.data.length > 4 * Math.ceil(4 * 1024 * 1024 / 3)) throw new Error('Invalid screenshot');
+  const bytes = Buffer.from(image.data, 'base64');
+  if (!bytes.length || bytes.length > 4 * 1024 * 1024 || bytes.toString('base64') !== image.data || JSON.stringify(metadata).length > 30_000) throw new Error('Invalid screenshot');
+  const flush = async frame => {
+    signal.throwIfAborted();
+    await new Promise((resolve, reject) => write(frame, error => error ? reject(error) : resolve()));
+    signal.throwIfAborted();
+  };
+  await flush({ type: 'automation-image', id, mimeType: 'image/png', bytes: bytes.length });
+  for (let offset = 0, index = 0; offset < bytes.length; offset += MAX_CHUNK, index++) {
+    await flush({ type: 'automation-image-chunk', id, index, data: bytes.subarray(offset, offset + MAX_CHUNK).toString('base64') });
+  }
+  await flush({ type: 'automation-result', id, ok: true, value: { ...metadata, image: { mimeType: 'image/png' } } });
+}
+
 export function sendChunk(type, id, chunk) {
   let writable = true;
   for (let i = 0; i < chunk.length; i += MAX_CHUNK) {

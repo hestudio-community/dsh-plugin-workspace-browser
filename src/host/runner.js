@@ -252,11 +252,40 @@ function createRunner(config, workspaceId, onExit, workspacePath, environment, a
       case 'net-close':
         closeTunnel(id, false);
         return true;
+      case 'automation-image': {
+        if (Object.keys(message).length !== 4 || message.mimeType !== 'image/png' || !Number.isInteger(message.bytes) || message.bytes < 1 || message.bytes > LIMIT) return false;
+        const task = pending.get(id);
+        if (!task) return true; // A cancelled request may still be flushing a frame.
+        if (task.type !== 'automation' || task.method !== 'screenshot' || task.image) return false;
+        task.image = { size: message.bytes, length: 0, index: 0, chunks: [] };
+        return true;
+      }
+      case 'automation-image-chunk': {
+        const bytes = decodeChunk(message.data);
+        if (Object.keys(message).length !== 4 || !bytes || !Number.isInteger(message.index) || message.index < 0 || message.index >= Math.ceil(LIMIT / MAX_CHUNK)) return false;
+        const task = pending.get(id);
+        if (!task) return true;
+        const image = task.image;
+        if (!image || message.index !== image.index || bytes.length !== Math.min(MAX_CHUNK, image.size - image.length)) return false;
+        image.chunks.push(bytes);
+        image.length += bytes.length;
+        image.index++;
+        return true;
+      }
       case 'clipboard-result':
       case 'automation-result': {
         const task = pending.get(id);
-        if (task && message.type !== `${task.type}-result`) return false;
-        if (message.ok === true) task?.finish(null, message.value);
+        if (!task) return true;
+        if (message.type !== `${task.type}-result`) return false;
+        if (message.ok === true) {
+          if (task?.image) {
+            if (task.image.length !== task.image.size || !message.value || typeof message.value !== 'object' || Array.isArray(message.value) || message.value.image?.mimeType !== 'image/png' || Object.keys(message.value.image).length !== 1 || JSON.stringify(message.value).length > 30_000) return false;
+            task.finish(null, { ...message.value, image: { mimeType: 'image/png', data: Buffer.concat(task.image.chunks, task.image.size).toString('base64') } });
+          } else {
+            if (task?.method === 'screenshot' || message.value?.image || JSON.stringify(message.value ?? null).length > 30_000) return false;
+            task?.finish(null, message.value);
+          }
+        }
         else task?.finish(new BrowserError('browser_action_failed', 'Chromium could not complete the operation; the page may have changed.', 409));
         return true;
       }
@@ -399,7 +428,7 @@ function createRunner(config, workspaceId, onExit, workspacePath, environment, a
           signal?.removeEventListener('abort', cancel);
           if (error) reject(error); else resolve(value);
         }
-        pending.set(id, { type, finish });
+        pending.set(id, { type, method: request.method, finish });
         signal?.addEventListener('abort', cancel, { once: true });
         if (!send({ type, id, request })) finish(runnerUnavailable());
       });

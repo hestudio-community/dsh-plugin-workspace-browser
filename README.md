@@ -24,8 +24,13 @@ cookies.
 - **Chromium controls** to restart Chromium while keeping the profile and tabs,
   or to close the browser run.
 - An idle timeout that retires the browser after its last view disconnects.
-- Optional agent access, off by default in each Session. The agent tool can
-  list tabs, navigate, inspect, click, fill, and scroll.
+- Optional agent access, off by default in each Session. Structured actions can
+  list, open and close tabs; navigate, go back and forward, and reload; inspect,
+  click, fill, scroll, press an allowed key, choose a native single-select option,
+  set a checkbox state, and capture a viewport screenshot. Screenshots require
+  an image-capable model and DSH image attachment support. They can include
+  sensitive page pixels that text inspection omits. See
+  [agent actions and safeguards](docs/developer/development.md#browser-use-authorization).
 - Optional two-way plain-text clipboard between your device and the workspace
   browser. Enable it separately for each Session; agent access is not required.
   Paste into the focused display using your usual paste shortcut. To copy back
@@ -84,8 +89,13 @@ path to override the CLI selection; this does not select a remote engine.
 
 Apple Silicon runner checks have passed environment detection, native image
 building, sandboxed startup, navigation, inspection, and a clean restart.
-Intel runtime checks and real Desktop and Web UI verification remain pending;
-see the [macOS acceptance checks](docs/developer/development.md#macos-acceptance-checks).
+The structured actions and screenshot transport also passed a real Chromium
+integration test on native arm64 Docker Desktop using a prepared validation
+image that overlays current sources on the previously installed image. That
+check was not a clean production image rebuild or a deployed plugin/UI test.
+Intel, Linux, Windows, and real Desktop and Web UI acceptance remain pending;
+see the [verification status](docs/developer/development.md#build-and-verification-status)
+and [macOS acceptance checks](docs/developer/development.md#macos-acceptance-checks).
 
 ## Learn more
 

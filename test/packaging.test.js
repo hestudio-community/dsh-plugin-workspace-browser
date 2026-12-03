@@ -44,7 +44,7 @@ test('Docker context, COPY and protocol metadata match the shared build contract
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(RUNNER_VERSION, pkg.version);
   assert.equal(RUNNER_IMAGE, `dsh-plugin-workspace-browser-runner:v${pkg.version.replace('+', '_')}`);
-  assert.equal(RUNNER_PROTOCOL, '4');
+  assert.equal(RUNNER_PROTOCOL, '5');
   assert.equal(RUNNER_PROTOCOL_LABEL, 'dev.dsh.dsh-plugin-workspace-browser.runner-protocol');
   assert.equal(RUNNER_VERSION_LABEL, 'dev.dsh.dsh-plugin-workspace-browser.plugin-version');
 

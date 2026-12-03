@@ -6,6 +6,7 @@ import { connect, createServer as createTcpServer } from 'node:net';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { createProxy } from '../runner/proxy.mjs';
+import { MAX_CHUNK, sendAutomationResult } from '../runner/protocol.mjs';
 import { resolveRootAccount } from '../src/host/root-account.js';
 import { browserIdentity, workspaceMount } from '../src/host/workspace.js';
 import { dockerCommand, createRunnerLauncher } from '../src/host/runner.js';
@@ -441,6 +442,102 @@ test('a ready runner exiting independently notifies the pool once and closes att
   await runner.stop();
   assert.equal(exits, 1);
   assert.deepEqual(engine.stops, []);
+});
+
+test('screenshot transport flushes bounded chunks and reassembles the maximum image', async (t) => {
+  const engine = fakeEngine();
+  const runner = start(engine.launcher(), 'screenshot');
+  t.after(() => runner.stop());
+  await runner.ready;
+  const [{ stdin, stdout }] = engine.launches;
+  let id;
+  stdin.once('data', line => { id = JSON.parse(line).id; });
+  const result = runner.automation({ method: 'screenshot', tabId: 'tab' });
+  const bytes = Buffer.alloc(4 * 1024 * 1024, 7);
+  const value = { tabId: 'tab', url: 'about:blank', image: { mimeType: 'image/png', data: bytes.toString('base64') } };
+  let inFlight = false;
+  let count = 0;
+  await sendAutomationResult(id, value, new AbortController().signal, (frame, callback) => {
+    assert.equal(inFlight, false);
+    inFlight = true;
+    const line = `${JSON.stringify(frame)}\n`;
+    assert.ok(Buffer.byteLength(line) < 256 * 1024);
+    if (frame.type === 'automation-image-chunk') {
+      assert.ok(Buffer.from(frame.data, 'base64').length <= MAX_CHUNK);
+      count++;
+    }
+    stdout.write(line);
+    queueMicrotask(() => { inFlight = false; callback(); });
+    return false;
+  });
+  assert.equal(count, bytes.length / MAX_CHUNK);
+  assert.deepEqual(await result, value);
+});
+
+test('image producer stops subsequent frames on cancellation and rejects oversized images', async () => {
+  const controller = new AbortController();
+  const value = { image: { mimeType: 'image/png', data: Buffer.alloc(MAX_CHUNK + 1).toString('base64') } };
+  const frames = [];
+  await assert.rejects(sendAutomationResult('id', value, controller.signal, (frame, callback) => {
+    frames.push(frame);
+    controller.abort();
+    callback();
+  }), { name: 'AbortError' });
+  assert.equal(frames.length, 1);
+  value.image.data = Buffer.alloc(4 * 1024 * 1024 + 1).toString('base64');
+  await assert.rejects(sendAutomationResult('id', value, new AbortController().signal), /Invalid screenshot/);
+});
+
+test('malformed, reordered, truncated and non-screenshot image streams fail closed', async (t) => {
+  const startFrame = { type: 'automation-image', mimeType: 'image/png', bytes: 3 };
+  const chunk = { type: 'automation-image-chunk', index: 0, data: Buffer.from('png').toString('base64') };
+  for (const [method, frames] of [
+    ['list', [startFrame]],
+    ['screenshot', [{ ...startFrame, bytes: 4 * 1024 * 1024 + 1 }]],
+    ['screenshot', [startFrame, startFrame]],
+    ['screenshot', [chunk]],
+    ['screenshot', [startFrame, { ...chunk, index: 1 }]],
+    ['screenshot', [startFrame, { ...chunk, data: '!!!!' }]],
+    ['screenshot', [startFrame, { ...chunk, data: Buffer.alloc(4).toString('base64') }]],
+    ['screenshot', [startFrame, { type: 'automation-result', ok: true, value: { image: { mimeType: 'image/png' } } }]],
+    ['screenshot', [{ type: 'automation-result', ok: true, value: { image: { mimeType: 'image/png', data: 'inline' } } }]],
+  ]) {
+    await t.test(JSON.stringify(frames), async () => {
+      const engine = fakeEngine();
+      const runner = start(engine.launcher(), 'bad-image');
+      await runner.ready;
+      const [{ stdin, stdout }] = engine.launches;
+      let id;
+      stdin.once('data', line => { id = JSON.parse(line).id; });
+      const result = runner.automation({ method });
+      const rejected = assert.rejects(result, { code: 'runner_unavailable' });
+      for (const frame of frames) stdout.write(`${JSON.stringify({ ...frame, id })}\n`);
+      await rejected;
+      await runner.stop();
+    });
+  }
+});
+
+test('cancelled image frames are discarded without affecting later commands', async (t) => {
+  const engine = fakeEngine();
+  const runner = start(engine.launcher(), 'cancel-image');
+  t.after(() => runner.stop());
+  await runner.ready;
+  const [{ stdin, stdout }] = engine.launches;
+  const requests = [];
+  stdin.on('data', line => requests.push(JSON.parse(line)));
+  const controller = new AbortController();
+  const result = runner.automation({ method: 'screenshot' }, controller.signal);
+  const id = requests[0].id;
+  stdout.write(`${JSON.stringify({ type: 'automation-image', id, mimeType: 'image/png', bytes: 3 })}\n`);
+  const rejected = assert.rejects(result, { code: 'action_cancelled' });
+  controller.abort();
+  await rejected;
+  stdout.write(`${JSON.stringify({ type: 'automation-image-chunk', id, index: 0, data: 'cG5n' })}\n`);
+  stdout.write(`${JSON.stringify({ type: 'automation-result', id, ok: true, value: { image: { mimeType: 'image/png' } } })}\n`);
+  const next = runner.automation({ method: 'list' });
+  stdout.write(`${JSON.stringify({ type: 'automation-result', id: requests.at(-1).id, ok: true, value: { tabs: [] } })}\n`);
+  assert.deepEqual(await next, { tabs: [] });
 });
 
 test('ambiguous container lookup prevents shutdown by name or ID', async () => {

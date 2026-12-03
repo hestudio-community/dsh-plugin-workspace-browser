@@ -12,7 +12,7 @@ import { AutomationError, createAutomation } from './automation.mjs';
 import { browserIdentity, displayIdentity, migrateProfile, privilegeArgs, workspaceStartupError } from './identity.mjs';
 import { networkIsolated } from './network-isolation.mjs';
 import { recoverProfile } from './profile-recovery.mjs';
-import { readFrames, send, sendChunk } from './protocol.mjs';
+import { readFrames, send, sendAutomationResult, sendChunk } from './protocol.mjs';
 import { watchWindowTitle } from './window-title.mjs';
 import { createProxy } from './proxy.mjs';
 
@@ -134,7 +134,7 @@ async function runJobs() {
       try {
         controller.signal.throwIfAborted();
         const value = await automate(request, controller.signal);
-        if (ready && !controller.signal.aborted) send({ type: 'automation-result', id, ok: true, value });
+        if (ready && !controller.signal.aborted) await sendAutomationResult(id, value, controller.signal);
       } catch (error) {
         const message = error instanceof AutomationError ? error.message : 'Browser operation failed or became stale';
         if (ready && !controller.signal.aborted) send({ type: 'automation-result', id, ok: false, error: message });
