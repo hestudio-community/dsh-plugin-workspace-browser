@@ -74,7 +74,6 @@ test('view request rejects legacy bodies and unresolved Sessions without startin
   const routes = new Map();
   const peer = { id: 'owner', principal: { kind: 'owner' }, signal: new AbortController().signal };
   const dispose = registerWeb({
-    connection: { browserPeer: peer, admit: () => ({ peer }) },
     webServer: {
       register({ path, handler }) { routes.set(path, handler); return () => routes.delete(path); },
       registerUpgrade: () => () => {},
@@ -93,7 +92,7 @@ test('view request rejects legacy bodies and unresolved Sessions without startin
       writeHead(status) { response = { status }; },
       end(data) { response.body = JSON.parse(data); },
     };
-    await routes.get(`${API}${path}`)(req, res);
+    await routes.get(`${API}${path}`)(req, res, peer);
     return response;
   }
 
@@ -148,32 +147,28 @@ test('Desktop forwarding accepts only loopback marked JSON POSTs from the authen
   const owner = { id: 'browser', principal: { kind: 'owner' }, signal: new AbortController().signal };
   const routes = new Map();
   let upgrade;
-  let issued = 0;
-  let admitted = 0;
+  const issued = [];
+  function selectedPeer(cookie) {
+    if (!cookie) return undefined;
+    if (cookie === 'other') return { ...owner, id: 'other' };
+    if (cookie === 'revoked') return { ...owner, signal: AbortSignal.abort() };
+    if (cookie === 'guest') return { ...owner, principal: { kind: 'guest' } };
+    return owner;
+  }
   let allowedOrigins = [];
   const environmentCalls = [];
   const runnerVersion = RUNNER_VERSION;
   const checks = ['dockerConfig', 'dockerCli', 'dockerEngine', 'runnerImage'].map(id => ({ id, status: 'pass' }));
   const dispose = registerWeb({
-    connection: {
-      browserPeer: owner,
-      admit({ headers }) {
-        admitted++;
-        if (!headers.cookie) return { rejection: 401 };
-        if (headers.cookie === 'other') return { peer: { ...owner, id: 'other' } };
-        if (headers.cookie === 'guest') return { peer: { ...owner, principal: { kind: 'guest' } } };
-        return { peer: owner };
-      },
-    },
+    connection: { browserPeer: owner },
     webServer: {
-      register({ path, handler }) { routes.set(path, handler); return () => {}; },
-      registerUpgrade({ handler }) { upgrade = handler; return () => {}; },
+      register({ path, handler, auth }) { assert.equal(auth, 'required'); routes.set(path, handler); return () => {}; },
+      registerUpgrade({ handler, auth }) { assert.equal(auth, 'required'); upgrade = handler; return () => {}; },
     },
   }, {
     async issue(session, peer) {
       assert.equal(session, 'blank');
-      assert.equal(peer, owner.id);
-      issued++;
+      issued.push(peer);
       return { ticket: 'test-ticket', runId: 'test-run', generation: 'test-generation' };
     },
   }, {
@@ -210,13 +205,14 @@ test('Desktop forwarding accepts only loopback marked JSON POSTs from the authen
     [DESKTOP_REQUEST_HEADER]: DESKTOP_REQUEST_VERSION, cookie: 'owner' };
   const request = async ({ headers = {}, remoteAddress = '127.0.0.1', method = 'POST', path = '/view', value = { sessionId: 'blank' } } = {}) => {
     let reply;
+    const merged = { ...desktop, ...headers };
     await routes.get(`${API}${path}`)({
-      method, socket: { remoteAddress }, headers: { ...desktop, ...headers },
+      method, socket: { remoteAddress }, headers: merged,
       async *iterator() { yield Buffer.from(JSON.stringify(value)); },
     }, {
       writeHead(status, fields) { reply = { status, fields }; },
       end(data) { reply.body = JSON.parse(data); },
-    });
+    }, selectedPeer(merged.cookie));
     assert.equal(reply.fields['Access-Control-Allow-Origin'], undefined);
     return reply;
   };
@@ -244,13 +240,12 @@ test('Desktop forwarding accepts only loopback marked JSON POSTs from the authen
     end(data) { upgradeReply = data; },
   });
   assert.match(upgradeReply, /^HTTP\/1\.1 403/);
-  assert.equal(admitted, 0);
-  for (const [cookie, expected] of [[undefined, 401], ['other', 403], ['guest', 403]]) {
+  for (const [cookie, expected] of [[undefined, 401], ['revoked', 403], ['guest', 403]]) {
     const { status, body } = await request({ headers: { cookie } });
     assert.equal(status, expected);
     assert.equal(body.code, 'access_denied');
   }
-  assert.equal(issued, 0);
+  assert.deepEqual(issued, []);
   const expectedView = { ok: true, ticket: 'test-ticket', runId: 'test-run', generation: 'test-generation' };
   assert.deepEqual((await request()).body, expectedView);
   assert.deepEqual((await request({ path: '/agent/status' })).body,
@@ -267,7 +262,7 @@ test('Desktop forwarding accepts only loopback marked JSON POSTs from the authen
   assert.equal(routes.has(`${API}/agent/decision`), false);
   assert.deepEqual((await request({ headers: { origin: 'http://127.0.0.1:4321',
     [DESKTOP_REQUEST_HEADER]: undefined, 'sec-fetch-site': 'same-origin' } })).body, expectedView);
-  assert.equal(issued, 2);
+  assert.deepEqual(issued, [owner.id, owner.id]);
 
   const web = { origin: 'http://127.0.0.1:4321', [DESKTOP_REQUEST_HEADER]: undefined, 'sec-fetch-site': 'same-origin' };
   for (const [path, expected] of [
@@ -280,7 +275,7 @@ test('Desktop forwarding accepts only loopback marked JSON POSTs from the authen
       [{ [DESKTOP_REQUEST_HEADER]: undefined }, 403, 'origin_denied'],
       [{ ...web, cookie: undefined }, 401, 'access_denied'],
       [{ cookie: 'guest' }, 403, 'access_denied'],
-      [{ cookie: 'other' }, 403, 'access_denied'],
+      [{ cookie: 'revoked' }, 403, 'access_denied'],
     ]) {
       const reply = await request({ path, headers, value: {} });
       assert.equal(reply.status, status);
@@ -289,20 +284,22 @@ test('Desktop forwarding accepts only loopback marked JSON POSTs from the authen
     for (const value of [{ sessionId: 'blank' }, { runnerVersion }, { dockerfile: '/tmp/Dockerfile' }, [], null]) {
       assert.equal((await request({ path, value })).body.code, 'invalid_body');
     }
-    for (const headers of [web, {}]) {
+    for (const headers of [{ ...web, cookie: 'other' }, {}]) {
       const reply = await request({ path, headers, value: {} });
       assert.equal(reply.status, 200);
       assert.deepEqual(reply.body, expected);
     }
   }
   assert.deepEqual(environmentCalls, ['check', 'check', 'status', 'status', 'build', 'build']);
-  assert.equal(issued, 2);
+  assert.deepEqual(issued, [owner.id, owner.id]);
+  assert.deepEqual((await request({ headers: { cookie: 'other' } })).body, expectedView);
+  assert.equal(issued.at(-1), 'other');
 
   const proxy = { remoteAddress: '192.0.2.10' };
   const proxied = { host: 'backend:4321', origin: 'https://ui.example.test', [DESKTOP_REQUEST_HEADER]: undefined };
   const upgradeStatus = (headers) => {
     let response;
-    upgrade({ method: 'GET', socket: proxy, headers }, { end(data) { response = data; } });
+    upgrade({ method: 'GET', socket: proxy, headers }, { end(data) { response = data; } }, Buffer.alloc(0), selectedPeer(headers.cookie));
     return Number(response.split(' ')[1]);
   };
   for (const headers of [
@@ -310,16 +307,14 @@ test('Desktop forwarding accepts only loopback marked JSON POSTs from the authen
     { origin: undefined, forwarded: 'proto=https;host=ui.example.test',
       'x-forwarded-host': 'ui.example.test', 'x-forwarded-proto': 'https' },
   ]) {
-    const before = admitted;
     const merged = { ...proxied, ...headers, cookie: 'owner' };
     assert.equal((await request({ ...proxy, headers: merged })).body.code, 'origin_denied');
     assert.equal(upgradeStatus(merged), 403);
-    assert.equal(admitted, before);
   }
   assert.equal((await request({ ...proxy, headers: proxied })).body.code, 'origin_denied');
   assert.equal(upgradeStatus(proxied), 403);
   allowedOrigins = [proxied.origin];
-  for (const [cookie, status] of [[undefined, 401], ['guest', 403], ['other', 403]]) {
+  for (const [cookie, status] of [[undefined, 401], ['guest', 403], ['revoked', 403]]) {
     const headers = { ...proxied, cookie };
     const reply = await request({ ...proxy, headers });
     assert.equal(reply.status, status);
@@ -328,10 +323,8 @@ test('Desktop forwarding accepts only loopback marked JSON POSTs from the authen
   }
   assert.deepEqual((await request({ ...proxy, headers: proxied })).body, expectedView);
   allowedOrigins = [];
-  const before = admitted;
   assert.equal((await request({ ...proxy, headers: proxied })).body.code, 'origin_denied');
   assert.equal(upgradeStatus({ ...proxied, cookie: 'owner' }), 403);
-  assert.equal(admitted, before);
 });
 
 test('Session changing workspace while runner starts cannot obtain a ticket for the old room', async (t) => {
@@ -569,7 +562,7 @@ test('stream announces ownership only after ticket redemption and leaves RFB bin
   const server = createServer();
   const owner = { id: 'owner', principal: { kind: 'owner' }, signal: new AbortController().signal };
   const dispose = registerWeb({
-    connection: { browserPeer: owner, admit: () => ({ peer: owner }) },
+    connection: { browserPeer: { ...owner, id: 'in-process' } },
     webServer: {
       register: () => () => {},
       registerUpgrade({ handler }) {
@@ -577,7 +570,7 @@ test('stream announces ownership only after ticket redemption and leaves RFB bin
           if (req.headers.host === 'backend:4321') {
             Object.defineProperty(socket, 'remoteAddress', { value: '192.0.2.10' });
           }
-          handler(req, socket, head);
+          handler(req, socket, head, owner);
         };
         server.on('upgrade', upgrade);
         return () => server.off('upgrade', upgrade);
@@ -652,7 +645,6 @@ test('the agent integration defaults on, but manual browser endpoints do not wai
     let dispose;
     const ctx = {
       workspaceRegistry: {},
-      connection: {},
       webServer: { register, registerUpgrade: register },
       effect(setup) { dispose = setup(); },
       on(event, listener) {
@@ -666,7 +658,7 @@ test('the agent integration defaults on, but manual browser endpoints do not wai
         return { dispose() { bindingDisposals++; } }; // The tool registry never becomes available.
       },
     };
-    assert.deepEqual(inject, ['workspaceRegistry', 'connection', 'webServer']);
+    assert.deepEqual(inject, ['workspaceRegistry', 'webServer']);
     apply(ctx, { ...config, agentEnabled: { get: () => currentValue } });
     try {
       assert.equal(injectionCount, agentEnabled ? 1 : 0);
@@ -757,6 +749,7 @@ test('Session grants work before the display connects and last until revoked or 
   view.release();
   assert.equal(agent.status('s').access.sessionId, 's');
   assert.equal(agent.status('other').access, null);
+  await assert.rejects(tool.execute({ action: 'list' }, { signal: AbortSignal.timeout(1000) }), { code: 'agent_access_denied' });
   await assert.rejects(run('other'), { code: 'agent_access_denied' });
   const privateNavigation = { action: 'navigate', tabId: 'tab', url: 'http://192.168.31.1:8080/' };
   await assert.rejects(run('other', privateNavigation), { code: 'agent_access_denied' });

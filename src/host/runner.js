@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { connect } from 'node:net';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PROJECT_ID } from '../shared/identity.js';
 import { BrowserError, MAX_CHUNK, MAX_FRAME, validId } from '../shared/protocol.js';
@@ -44,7 +44,7 @@ export function dockerCommand(config, host = process, exists = existsSync) {
   const windows = host.platform === 'win32';
   const mac = host.platform === 'darwin';
   const home = mac ? (host.env.HOME || homedir()) : '';
-  const macExecutables = ['/usr/local/bin/docker', join(home, '.docker/bin/docker'), '/Applications/Docker.app/Contents/Resources/bin/docker'];
+  const macExecutables = ['/usr/local/bin/docker', posix.join(home, '.docker/bin/docker'), '/Applications/Docker.app/Contents/Resources/bin/docker'];
   const executable = config.dockerExecutable || (windows
     ? join(host.env.ProgramFiles || 'C:\\Program Files', 'Docker', 'Docker', 'resources', 'bin', 'docker.exe')
     : mac ? (macExecutables.find(path => exists(path)) || macExecutables[0]) : '/usr/bin/docker');
@@ -53,7 +53,7 @@ export function dockerCommand(config, host = process, exists = existsSync) {
     throw environmentError('docker_config_invalid');
   }
   const systemEndpoint = windows ? 'npipe:////./pipe/dockerDesktopLinuxEngine' : 'unix:///var/run/docker.sock';
-  const macSocket = join(home, '.docker/run/docker.sock');
+  const macSocket = posix.join(home, '.docker/run/docker.sock');
   const endpoint = mac && exists(macSocket) ? `unix://${macSocket}` : systemEndpoint;
   const localEndpoints = mac ? [systemEndpoint, `unix://${macSocket}`] : [endpoint];
   if ((host.env.DOCKER_HOST && !localEndpoints.includes(host.env.DOCKER_HOST)) ||

@@ -47,7 +47,7 @@ function configuredOrigins(entries) {
   return origins;
 }
 
-function admit(connection, req, allowedOrigins, allowDesktopPost = false) {
+function admit(peer, req, allowedOrigins, allowDesktopPost = false) {
   const expected = localOrigin(req);
   const origin = req.headers.origin;
   // Desktop's owned-Host forwarder removes Origin and Sec-Fetch-Site and attaches its auth cookie.
@@ -57,11 +57,9 @@ function admit(connection, req, allowedOrigins, allowDesktopPost = false) {
   if (!(expected && (origin === expected || desktopPost)) && !allowedOrigins.has(origin)) {
     throw new BrowserError('origin_denied', `Open ${PROJECT_ID} from local DSH Web, a configured DSH Web origin, or the main DSH Desktop window.`, 403);
   }
-  const admission = connection.admit({ headers: req.headers });
-  if ('rejection' in admission || admission.peer.id !== connection.browserPeer.id || admission.peer.principal.kind !== 'owner') {
-    throw new BrowserError('access_denied', 'Sign in to DSH on this computer first.', admission.rejection || 403);
+  if (!peer?.id || peer.principal?.kind !== 'owner' || peer.signal.aborted) {
+    throw new BrowserError('access_denied', 'Sign in to DSH on this computer first.', peer ? 403 : 401);
   }
-  return admission.peer;
 }
 
 function respond(res, status, data) {
@@ -108,10 +106,10 @@ export function registerWeb(ctx, pool, agent, environment, getAllowedWebOrigins 
   const disposers = [];
   let stopped = false;
 
-  const handle = (path, fields) => async (req, res) => {
+  const handle = (path, fields) => async (req, res, peer) => {
     try {
       if (stopped) throw new BrowserError('plugin_unavailable', 'The browser plugin is stopping.', 503);
-      const peer = admit(ctx.connection, req, configuredOrigins(getAllowedWebOrigins()), true);
+      admit(peer, req, configuredOrigins(getAllowedWebOrigins()), true);
       if (req.method !== 'POST') {
         res.setHeader('Allow', 'POST');
         throw new BrowserError('invalid_method', 'Expected POST.', 405);
@@ -150,10 +148,9 @@ export function registerWeb(ctx, pool, agent, environment, getAllowedWebOrigins 
     }
   };
 
-  const upgrade = (req, socket, head) => {
+  const upgrade = (req, socket, head, peer) => {
     if (stopped || connections.size >= 32) { rejectUpgrade(socket, 503); return; }
-    let peer;
-    try { peer = admit(ctx.connection, req, configuredOrigins(getAllowedWebOrigins())); }
+    try { admit(peer, req, configuredOrigins(getAllowedWebOrigins())); }
     catch (error) { rejectUpgrade(socket, error.status || 403); return; }
     wsServer.handleUpgrade(req, socket, head, (ws) => {
       let stream;
@@ -219,9 +216,9 @@ export function registerWeb(ctx, pool, agent, environment, getAllowedWebOrigins 
 
   try {
     for (const [path, fields] of Object.entries(methods)) {
-      disposers.push(ctx.webServer.register({ kind: 'exact', path: `${API}${path}`, handler: handle(path, fields) }));
+      disposers.push(ctx.webServer.register({ kind: 'exact', path: `${API}${path}`, auth: 'required', handler: handle(path, fields) }));
     }
-    disposers.push(ctx.webServer.registerUpgrade({ path: `${API}/stream`, handler: upgrade }));
+    disposers.push(ctx.webServer.registerUpgrade({ path: `${API}/stream`, auth: 'required', handler: upgrade }));
   } catch (error) {
     dispose();
     throw error;

@@ -9,7 +9,7 @@ import { resolveRootAccount, rootAccountName } from './root-account.js';
 import { createWorkspaceAccess } from './workspace-access.js';
 import { registerWeb } from './web.js';
 
-export const inject = ['workspaceRegistry', 'connection', 'webServer'];
+export const inject = ['workspaceRegistry', 'webServer'];
 
 export const Config = Schema.object({
   agentEnabled: Schema.boolean().default(true).volatile().description(`Register the ${PROJECT_ID} tool. Each Session must explicitly enable access to its workspace browser.`),
